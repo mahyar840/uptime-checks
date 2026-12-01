@@ -1,0 +1,81 @@
+# سازنده‌ی ریلز باکیفیت (۹ آذر ۱۴۰۵): Playwright فریم‌به‌فریم + ffmpeg + موزیک ساخته‌شده با کد
+# اجرا: workflow_dispatch با spec (JSON). اگر upload_key داده شود، فیلم در instagram-agent (/admin/media) بارگذاری می‌شود.
+name: reel
+on:
+  workflow_dispatch:
+    inputs:
+      spec:
+        description: "JSON: hook, title, photo, bullets, price, old_price, badge, cta"
+        required: true
+      upload_key:
+        description: "نام فایل در MEDIA_KV (مثلاً reel_x.mp4)؛ خالی = فقط artifact"
+        required: false
+        default: ""
+      plan:
+        description: "JSON برنامه‌ی اینستاگرام (title, caption, pub_at, brand)؛ خالی = فقط بارگذاری"
+        required: false
+        default: ""
+concurrency: { group: reel, cancel-in-progress: false }
+permissions:
+  contents: write
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with: { sparse-checkout: tools/reel }
+      - name: ابزارها
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg >/dev/null
+          pip install -q numpy
+          cd tools/reel && npm init -y >/dev/null && npm i -s playwright@1.49.1 && npx playwright install --with-deps chromium >/dev/null
+          npm pack vazirmatn@33.0.3 -s && tar xzf vazirmatn-33.0.3.tgz && mkdir -p fonts && cp package/fonts/ttf/*.ttf fonts/
+      - name: عکس کالا و ساخت
+        env:
+          SPEC: ${{ inputs.spec }}
+        run: |
+          cd tools/reel
+          printf '%s' "$SPEC" > spec.json
+          P=$(python3 -c "import json;print(json.load(open('spec.json')).get('photo',''))")
+          if [ -n "$P" ] && echo "$P" | grep -q '^http'; then
+            curl -sSL -A 'Mozilla/5.0' -o photo.bin "$P" && python3 -c "
+          import json;s=json.load(open('spec.json'));s['photo']='photo.bin';json.dump(s,open('spec.json','w'),ensure_ascii=False)"
+            file photo.bin
+          fi
+          # صحنه‌های تصویری: هر صحنه‌ی دارای prompt ← تصویر واقعی‌نما (Flux، رایگان از pollinations)
+          python3 - <<'PY'
+          import json,urllib.parse,urllib.request,time
+          s=json.load(open('spec.json'))
+          for i,sc in enumerate(s.get('scenes',[])):
+            if str(sc.get('img','')).startswith('http'):
+              b=urllib.request.urlopen(urllib.request.Request(sc['img'],headers={'User-Agent':'Mozilla/5.0'}),timeout=60).read(); open('scene%d.jpg'%i,'wb').write(b); sc['img']='scene%d.jpg'%i
+            if sc.get('prompt') and not sc.get('img'):
+              u='https://image.pollinations.ai/prompt/'+urllib.parse.quote(sc['prompt'])+'?width=1080&height=1920&model=flux&nologo=true&seed='+str(sc.get('seed',100+i))
+              for k in range(4):
+                try:
+                  b=urllib.request.urlopen(urllib.request.Request(u,headers={'User-Agent':'Mozilla/5.0'}),timeout=180).read()
+                  if len(b)>20000: open('scene%d.jpg'%i,'wb').write(b); sc['img']='scene%d.jpg'%i; break
+                except Exception as e: print('img err',i,e)
+                time.sleep(8)
+          f=s.get('final') or {}
+          if str(f.get('photo','')).startswith('http'):
+            b=urllib.request.urlopen(urllib.request.Request(f['photo'],headers={'User-Agent':'Mozilla/5.0'}),timeout=60).read(); open('fphoto.bin','wb').write(b); f['photo']='fphoto.bin'
+          json.dump(s,open('spec.json','w'),ensure_ascii=False)
+          print([sc.get('img') for sc in s.get('scenes',[])])
+          PY
+          if grep -q '"scenes"' spec.json; then node render2.mjs spec.json reel.mp4 fonts; else node render.mjs spec.json reel.mp4 fonts; fi
+      - name: نسخه در شاخه‌ی reel-out (برای پیش‌نمایش و برداشت دستیار)
+        env:
+          PLAN: ${{ inputs.plan }}
+          KEY: ${{ inputs.upload_key }}
+        run: |
+          cd tools/reel
+          git config --global user.email "reel@bot" && git config --global user.name "reel-bot"
+          R="${{ github.server_url }}/${{ github.repository }}"
+          mkdir out && cd out && git init -q -b reel-out && cp ../reel.mp4 "reel-${{ github.run_id }}.mp4"
+          if [ -n "$PLAN" ]; then python3 -c "import json,os;p=json.loads(os.environ['PLAN']);p['key']=os.environ['KEY'];open('plan-${{ github.run_id }}.json','w').write(json.dumps(p,ensure_ascii=False))"; fi
+          git add . && git commit -qm "reel ${{ github.run_id }}"
+          git push -q -f "https://x-access-token:${{ github.token }}@${R#https://}.git" reel-out
+      - uses: actions/upload-artifact@v4
+        with: { name: reel, path: tools/reel/reel.mp4, retention-days: 7 }

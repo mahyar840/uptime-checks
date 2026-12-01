@@ -1,0 +1,28 @@
+# ریلز خودکار روزانه (۱۱ آذر ۱۴۰۵): هر روز ۱۰ صبح تهران یک کالای پرفروش موجود ویدی‌کالا ← reel.yml ← برنامه‌ی اینستاگرام با وضعیت «در انتظار تأیید مدیر»
+name: reel-daily
+on:
+  schedule:
+    - cron: "41 6 * * *"
+  workflow_dispatch: {}
+permissions:
+  contents: write
+  actions: write
+jobs:
+  pick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: انتخاب کالا
+        run: python3 tools/reel/pick.py
+      - name: ذخیره‌ی فهرست استفاده‌شده
+        run: |
+          git config user.name "reel-bot" && git config user.email "reel@bot"
+          git add tools/reel/used.json && git commit -qm "ریلز روزانه: کالای استفاده‌شده" || true
+          git push -q || true
+      - name: ساخت ریلز
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          D=$(date -u +%Y%m%d)
+          gh workflow run reel.yml --ref main -f spec="$(cat tools/reel/spec_daily.json)" -f upload_key="reel_daily_$D.mp4" -f plan="$(cat tools/reel/plan_daily.json)"
