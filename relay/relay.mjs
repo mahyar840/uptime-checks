@@ -29,20 +29,36 @@ const post = async (path, body) => {
   return {};
 };
 
-const cookies = (sess.cookies || []).filter((c) => /torob\.com$/.test(c.domain || '')).map((c) => ({
+const mapCk = (list) => (list || []).filter((c) => /torob\.com$/.test(c.domain || '')).map((c) => ({
   name: c.name, value: c.value, domain: c.domain, path: c.path || '/',
   expires: (c.session || !c.expires || c.expires < 0) ? -1 : Math.floor(c.expires),
   httpOnly: !!c.httpOnly, secure: !!c.secure, sameSite: 'Lax',
 }));
+const cookies = mapCk(sess.cookies);
 console.log(`cookies loaded: ${cookies.length}`);
 
 const browser = await chromium.launch();
-const ctx = await browser.newContext({
+const newCtx = () => browser.newContext({
   locale: 'fa-IR',
   userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36',
 });
+const ctx = await newCtx();
 await ctx.addCookies(cookies);
 const page = await ctx.newPage();
+// Extra seller accounts (e.g. 'mahal'): each gets its own browser context and cookie jar, created on first use.
+const extra = {};
+async function acctPage(acct) {
+  if (!acct || acct === 'main') return { page, ctx };
+  if (!/^[a-z0-9_]{2,20}$/.test(acct)) throw new Error('bad acct');
+  if (!extra[acct]) {
+    const c = await newCtx();
+    await c.addCookies(mapCk((sess.accts || {})[acct]));
+    const p = await c.newPage();
+    try { await p.goto('https://panel.torob.com/', { waitUntil: 'domcontentloaded', timeout: 45000 }); } catch (e) {}
+    extra[acct] = { page: p, ctx: c, lastCk: 0 };
+  }
+  return extra[acct];
+}
 try { await page.goto('https://panel.torob.com/t?instance_id=376', { waitUntil: 'domcontentloaded', timeout: 45000 }); } catch (e) {}
 await page.waitForTimeout(4000);
 console.log('panel landed: ' + new URL(page.url()).host + new URL(page.url()).pathname);
@@ -53,23 +69,26 @@ while (Date.now() - t0 < DUR) {
   stats.polls++;
   const job = await post('/gh-oidc/next', { hb: stats.polls % 10 === 1 });
   if (!job || !job.id) { await sleep(1000); continue; }
-  let res, ck = null;
+  let res, ck = null, acct = null;
   try {
     const req = JSON.parse(job.req);
+    acct = req.acct || null;
+    const A = await acctPage(acct);
     if (req.navigate) {
-      await page.goto(req.navigate, { waitUntil: 'domcontentloaded', timeout: 45000 });
-      await page.waitForTimeout(req.wait || 4000);
+      await A.page.goto(req.navigate, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      await A.page.waitForTimeout(req.wait || 4000);
     }
     let value = null;
-    if (req.expr) value = await page.evaluate(req.expr);
-    if (req.saveCookies || Date.now() - lastCk > 10 * 60000) { ck = await ctx.cookies(); lastCk = Date.now(); }
+    if (req.expr) value = await A.page.evaluate(req.expr);
+    if (acct && acct !== 'main') { if (req.saveCookies || Date.now() - A.lastCk > 10 * 60000) { ck = await A.ctx.cookies(); A.lastCk = Date.now(); } }
+    else if (req.saveCookies || Date.now() - lastCk > 10 * 60000) { ck = await ctx.cookies(); lastCk = Date.now(); }
     res = { ok: true, value, cookies: ck ? ck.length : null };
     stats.done++;
   } catch (e) {
     res = { error: String((e && e.message) || e).split('\n')[0].slice(0, 300) };
     stats.errors++;
   }
-  await post('/gh-oidc/done', { id: job.id, res, cookies: ck });
+  await post('/gh-oidc/done', { id: job.id, res, cookies: ck, acct });
 }
 const final = await ctx.cookies();
 await post('/gh-oidc/stop', { stats: { ...stats, min: Math.round((Date.now() - t0) / 60000) } });
